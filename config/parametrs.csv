@@ -1,5 +1,5 @@
 key,value
-package_name,example-package
-repo_target,https://github.com/example/example-repo.git
+package_name,flask
+repo_target,https://github.com/pallets/flask.git
 repo_mode,clone
 ascii_tree_mode,compact

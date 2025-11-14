@@ -4,14 +4,24 @@
 Демонстрирует обработку ошибок для всех параметров.
 """
 import argparse
+import ast
 import csv
+import os
+import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
+import tomllib
 
 
 class ConfigError(Exception):
     """Ошибка конфигурации."""
+
+
+class DependencyError(Exception):
+    """Ошибка получения зависимостей."""
 
 
 def parse_args():
@@ -82,6 +92,68 @@ def is_valid_repo_target(value):
     return Path(value).exists()
 
 
+def get_repo_path(config):
+    repo_target = config['repo_target']
+    repo_mode = config['repo_mode']
+
+    if repo_mode == 'reuse':
+        path = Path(repo_target)
+        if not path.exists() or not (path / '.git').exists():
+            raise DependencyError(f"Путь '{path}' не является валидным git-репозиторием")
+        return path
+    elif repo_mode == 'clone':
+        parsed = urlparse(repo_target)
+        if not (parsed.scheme and parsed.netloc):
+            raise DependencyError("Для режима 'clone' repo_target должен быть URL")
+        temp_dir = Path('temp_repo')
+        temp_dir.mkdir(exist_ok=True)
+        temp_path = temp_dir / 'cloned'
+        if temp_path.exists():
+            shutil.rmtree(temp_path, ignore_errors=True)
+        try:
+            subprocess.run(['git', 'clone', repo_target, str(temp_path)], check=True, capture_output=True)
+            return temp_path
+        except subprocess.CalledProcessError as e:
+            raise DependencyError(f"Не удалось клонировать репозиторий: {e.stderr.decode()}")
+    else:
+        raise DependencyError("Неверный repo_mode")
+
+
+def parse_pyproject_toml(repo_path):
+    toml_path = repo_path / 'pyproject.toml'
+    if not toml_path.exists():
+        return None
+    with open(toml_path, 'rb') as f:
+        data = tomllib.load(f)
+    project = data.get('project', {})
+    dependencies = project.get('dependencies', [])
+    return dependencies
+
+
+def parse_setup_py(repo_path):
+    setup_path = repo_path / 'setup.py'
+    if not setup_path.exists():
+        return None
+    with open(setup_path, 'r', encoding='utf-8') as f:
+        content = f.read()
+    tree = ast.parse(content)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'setup':
+            for kw in node.keywords:
+                if kw.arg == 'install_requires':
+                    if isinstance(kw.value, ast.List):
+                        return [elt.s for elt in kw.value.elts if isinstance(elt, ast.Str)]
+    return []
+
+
+def get_dependencies(config):
+    repo_path = get_repo_path(config)
+    dependencies = parse_pyproject_toml(repo_path) or parse_setup_py(repo_path)
+    if dependencies is None:
+        raise DependencyError("Не найден pyproject.toml или setup.py в репозитории")
+    return dependencies
+
+
 def main():
     args = parse_args()
     try:
@@ -89,8 +161,25 @@ def main():
         print("Загруженные параметры:")
         for key, value in config.items():
             print(f"  {key} = {value}")
+        
+        # Этап 2: Получить и вывести прямые зависимости
+        dependencies = get_dependencies(config)
+        print("\nПрямые зависимости:")
+        for dep in dependencies:
+            print(f"  {dep}")
+        
+        # Очистка временных файлов
+        if config['repo_mode'] == 'clone':
+            temp_repo_path = Path('temp_repo')
+            if temp_repo_path.exists():
+                if os.name == 'nt':  # Windows
+                    os.system(f'rd /s /q "{temp_repo_path}"')
+                    
     except ConfigError as e:
         print(f"Ошибка конфигурации: {e}", file=sys.stderr)
+        return 1
+    except DependencyError as e:
+        print(f"Ошибка получения зависимостей: {e}", file=sys.stderr)
         return 1
     except Exception as e:
         print(f"Неожиданная ошибка: {e}", file=sys.stderr)
