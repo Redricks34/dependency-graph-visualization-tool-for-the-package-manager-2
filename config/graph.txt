@@ -1,0 +1,6 @@
+A: B, C, D
+D: E, F
+B: H, J
+C: P, O
+E: A, C
+F: B

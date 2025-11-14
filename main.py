@@ -89,7 +89,8 @@ def is_valid_repo_target(value):
     parsed = urlparse(value)
     if parsed.scheme and parsed.netloc:
         return parsed.scheme in ['http', 'https', 'git', 'ssh']
-    return Path(value).exists()
+    path = Path(value)
+    return path.exists() and (path.is_dir() or path.is_file())
 
 
 def get_repo_path(config):
@@ -130,6 +131,50 @@ def parse_pyproject_toml(repo_path):
     return dependencies
 
 
+def parse_graph_file(path):
+    deps = {}
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if ':' in line:
+                pkg, deps_str = line.split(':', 1)
+                pkg = pkg.strip()
+                deps_list = [d.strip() for d in deps_str.split(',') if d.strip()]
+                deps[pkg] = deps_list
+    return deps
+
+
+def build_graph(deps_dict, start_pkg):
+    visited = set()
+    graph = {}
+    
+    def dfs(pkg):
+        if pkg in visited:
+            return
+        visited.add(pkg)
+        graph[pkg] = deps_dict.get(pkg, [])
+        for dep in deps_dict.get(pkg, []):
+            dfs(dep)
+    
+    dfs(start_pkg)
+    return graph
+
+
+def print_tree(pkg, deps_dict, prefix="", is_last=True, visited=None, mode='compact'):
+    if visited is None:
+        visited = set()
+    marker = "(цикл)" if pkg in visited else ""
+    connector = "--" if is_last else "|-"
+    print(f"{prefix}{connector} {pkg} {marker}")
+    if pkg in visited:
+        return
+    visited.add(pkg)
+    deps = deps_dict.get(pkg, [])
+    for i, dep in enumerate(deps):
+        new_prefix = prefix + ("  " if is_last else "| ")
+        print_tree(dep, deps_dict, new_prefix, i == len(deps)-1, visited.copy(), mode)
+
+
 def parse_setup_py(repo_path):
     setup_path = repo_path / 'setup.py'
     if not setup_path.exists():
@@ -147,11 +192,18 @@ def parse_setup_py(repo_path):
 
 
 def get_dependencies(config):
-    repo_path = get_repo_path(config)
-    dependencies = parse_pyproject_toml(repo_path) or parse_setup_py(repo_path)
-    if dependencies is None:
-        raise DependencyError("Не найден pyproject.toml или setup.py в репозитории")
-    return dependencies
+    repo_target = config['repo_target']
+    if Path(repo_target).is_file():
+        deps_dict = parse_graph_file(Path(repo_target))
+        return deps_dict
+    else:
+        repo_path = get_repo_path(config)
+        dependencies = parse_pyproject_toml(repo_path) or parse_setup_py(repo_path)
+        if dependencies is None:
+            raise DependencyError("Не найден pyproject.toml или setup.py в репозитории")
+        # Для репо, создать dict с package_name
+        deps_dict = {config['package_name']: dependencies}
+        return deps_dict
 
 
 def main():
@@ -163,10 +215,18 @@ def main():
             print(f"  {key} = {value}")
         
         # Этап 2: Получить и вывести прямые зависимости
-        dependencies = get_dependencies(config)
-        print("\nПрямые зависимости:")
-        for dep in dependencies:
-            print(f"  {dep}")
+        deps_dict = get_dependencies(config)
+        if Path(config['repo_target']).is_file():
+            # Этап 3: Построить граф зависимостей
+            graph = build_graph(deps_dict, config['package_name'])
+            print("\nГраф зависимостей:")
+            print_tree(config['package_name'], graph, mode=config['ascii_tree_mode'])
+        else:
+            # Для репо, вывести прямые
+            dependencies = deps_dict.get(config['package_name'], [])
+            print("\nПрямые зависимости:")
+            for dep in dependencies:
+                print(f"  {dep}")
         
         # Очистка временных файлов
         if config['repo_mode'] == 'clone':
